@@ -93,7 +93,9 @@ atomic_fetch_xor(&var, val);
 ### 펜스
 ```c
 atomic_thread_fence(memory_order);  // 특정 순서의 barrier만 삽입
+atomic_signal_fence(memory_order);  // 컴파일러 재배치만 막음 (같은 스레드의 시그널 핸들러용)
 ```
+자세한 내용은 아래 [atomic_thread_fence](#atomic_thread_fence) 참고.
 
 모든 연산에 `_explicit` 버전이 있다. 안 붙이면 기본 `seq_cst`.
 
@@ -107,6 +109,107 @@ atomic_load(&q->tail);
 // explicit: 필요한 만큼만 지정
 atomic_load_explicit(&q->tail, memory_order_acquire);
 ```
+
+
+## atomic_thread_fence
+
+### 연산별 order와 펜스의 차이
+
+- `atomic_store_explicit(&x, 1, memory_order_release)`: order가 **그 연산 하나**에 붙는다.
+- `atomic_thread_fence(memory_order_release)`: 특정 변수와 상관없이 **펜스 앞뒤의 메모리 접근 전체**의 순서를 제한한다.
+
+| 펜스 | 막는 재배치 |
+|---|---|
+| `relaxed` | 아무것도 안 함 (no-op) |
+| `acquire` | 펜스 **앞의 load**보다 펜스 뒤의 읽기/쓰기가 먼저 실행되지 못함 |
+| `release` | 펜스 앞의 읽기/쓰기가 펜스 **뒤의 store**보다 늦게 실행되지 못함 |
+| `acq_rel` | acquire + release |
+| `seq_cst` | acq_rel + store→load 재배치까지 막음, 모든 seq_cst 연산과 전체 순서를 이룸 |
+
+### 동기화 조건
+
+펜스는 반드시 **atomic 변수 접근과 짝**을 이뤄야 스레드 간 동기화가 생긴다.
+release 펜스 뒤에 store가 있고, acquire 펜스 앞에 그 값을 읽는 load가 있어야 한다. 이 store/load는 `relaxed`여도 된다.
+
+```c
+// 스레드 A
+data = 42;
+atomic_thread_fence(memory_order_release);                   // (1)
+atomic_store_explicit(&ready, 1, memory_order_relaxed);      // (2)
+
+// 스레드 B
+if (atomic_load_explicit(&ready, memory_order_relaxed) == 1) {  // (3) (2)가 쓴 값을 읽음
+    atomic_thread_fence(memory_order_acquire);                  // (4)
+    print(data);  // 42 보장
+}
+```
+
+(3)이 (2)의 값을 읽었으므로 (1)과 (4)가 동기화되고, `data = 42`가 `print(data)`보다 먼저 일어난다(happens-before).
+위의 acquire/release 짝 예제와 결과는 같다.
+
+주의: `ready`가 일반 `int`라면 data race이고 UB(정의되지 않은 동작)다. 펜스가 있어도 공유 플래그는 atomic이어야 한다.
+
+### 펜스의 쓰임새
+
+**1. 스핀 루프 후 acquire 펜스**
+
+```c
+// 스핀하는 동안에는 relaxed, 성공했을 때만 acquire 비용을 냄
+while (atomic_load_explicit(&ready, memory_order_relaxed) == 0)
+    ;
+atomic_thread_fence(memory_order_acquire);
+```
+
+ARM 같은 약한 메모리 모델에서는 루프를 돌 때마다 acquire load를 하는 것보다 저렴하다.
+
+**2. 여러 store의 일괄 공개**
+
+```c
+a = 1; b = 2; c = 3;
+atomic_thread_fence(memory_order_release);   // 위의 쓰기가 아래 store들보다 먼저 보임
+atomic_store_explicit(&flag1, 1, memory_order_relaxed);
+atomic_store_explicit(&flag2, 1, memory_order_relaxed);
+```
+
+release store는 그 store 하나에만 걸리지만, release 펜스는 **뒤에 오는 모든 store**에 걸린다.
+
+**3. store→load 순서 보장 (seq_cst 펜스)**
+
+acquire/release로는 "내 store를 먼저 보이게 한 뒤 상대 값을 load"하는 순서를 보장할 수 없다. Dekker/Peterson 같은 상호배제나 "깨어날 사람이 있는지 확인" 패턴이 여기에 해당한다.
+
+```c
+// x = y = 0
+
+// 스레드 1
+atomic_store_explicit(&x, 1, memory_order_relaxed);
+atomic_thread_fence(memory_order_seq_cst);
+r1 = atomic_load_explicit(&y, memory_order_relaxed);
+
+// 스레드 2
+atomic_store_explicit(&y, 1, memory_order_relaxed);
+atomic_thread_fence(memory_order_seq_cst);
+r2 = atomic_load_explicit(&x, memory_order_relaxed);
+
+// seq_cst 펜스: r1 == 0 && r2 == 0 불가능
+// acq_rel 펜스였다면: 가능 (x86에서도 store buffer 때문에 실제로 발생)
+```
+
+futex 대기자 확인(값을 바꾼 뒤 대기자 수를 읽는 경우)에서도 같은 문제가 생긴다.
+
+### atomic_signal_fence
+
+- CPU 명령어를 내지 않고 **컴파일러 재배치만** 막는다.
+- 같은 스레드에서 실행되는 시그널 핸들러와 순서를 맞출 때만 쓴다. 다른 스레드와의 동기화에는 쓸 수 없다.
+- GCC에서는 사실상 `asm volatile("" ::: "memory")`와 같다.
+
+### 다른 API와의 대응
+
+| C11 | GCC builtin | 비고 |
+|---|---|---|
+| `atomic_thread_fence(memory_order_seq_cst)` | `__atomic_thread_fence(__ATOMIC_SEQ_CST)` | `__sync_synchronize()`와 같은 풀배리어 |
+| `atomic_thread_fence(memory_order_acquire)` | `__atomic_thread_fence(__ATOMIC_ACQUIRE)` | 리눅스 커널 `smp_rmb()`와 비슷한 용도 |
+| `atomic_thread_fence(memory_order_release)` | `__atomic_thread_fence(__ATOMIC_RELEASE)` | 리눅스 커널 `smp_wmb()`와 비슷한 용도 |
+| `atomic_signal_fence(...)` | `__atomic_signal_fence(...)` | 컴파일러 배리어 |
 
 
 ## __sync vs __atomic vs C11 atomic
@@ -142,6 +245,11 @@ atomic_compare_exchange_strong_explicit(&ptr, &old, new,
 | CAS | `lock cmpxchg` |
 | `atomic_fetch_add` | `lock xadd` |
 | `atomic_exchange` | `lock xchg` |
+| `atomic_thread_fence` (acquire / release / acq_rel) | 명령어 없음 (컴파일러 배리어만) |
+| `atomic_thread_fence` (seq_cst) | `mfence` (또는 `lock or [rsp], 0`) |
+| `atomic_signal_fence` (모든 order) | 명령어 없음 |
+
+참고로 ARM64(GCC)에서는 acquire 펜스가 `dmb ishld`, release·acq_rel·seq_cst 펜스가 `dmb ish`로 나온다. x86과 달리 acquire/release에도 실제 명령어가 들어간다.
 
 x86은 기본적으로 load-load, store-store 순서를 보장하므로 acquire/release가 추가 비용 없이 동작한다.
 seq_cst만 추가 fence(`mfence`)가 필요하므로 더 비싸다.
